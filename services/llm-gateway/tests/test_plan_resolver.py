@@ -7,6 +7,7 @@ from llm_gateway.services.plan_resolver import (
     PlanResolver,
     get_billing_period_number,
     is_pro_plan,
+    is_usage_based_plan,
 )
 
 
@@ -27,6 +28,23 @@ class TestIsProPlan:
     )
     def test_is_pro_plan(self, plan_key: str | None, expected: bool) -> None:
         assert is_pro_plan(plan_key) is expected
+
+
+class TestIsUsageBasedPlan:
+    @pytest.mark.parametrize(
+        "plan_key,expected",
+        [
+            ("posthog-code-usage-20260709", True),
+            ("posthog-code-usage-20260901", True),
+            ("posthog-code-pro-200-20260301", False),
+            ("posthog-code-free-20260301", False),
+            ("some-other-plan", False),
+            (None, False),
+            ("", False),
+        ],
+    )
+    def test_is_usage_based_plan(self, plan_key: str | None, expected: bool) -> None:
+        assert is_usage_based_plan(plan_key) is expected
 
 
 class TestGetBillingPeriodNumber:
