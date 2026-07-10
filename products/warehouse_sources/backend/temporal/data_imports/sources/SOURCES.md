@@ -190,6 +190,7 @@ the row lists both.
 | guru                    | HTTP                        | requests                                                        | ✅                          |
 | height                  | HTTP                        | requests                                                        | ✅                          |
 | hellobaton              | HTTP                        | requests                                                        | ✅                          |
+| hetzner                 | HTTP                        | requests                                                        | ✅                          |
 | hibob                   | HTTP                        | requests                                                        | ✅                          |
 | humanitix               | HTTP                        | requests                                                        | ✅                          |
 | hubplanner              | HTTP                        | requests                                                        | ✅                          |
@@ -574,7 +575,6 @@ doesn't conflict with concurrent PRs.
 - helicone
 - helpscout
 - heroku
-- hetzner
 - heygen
 - hibob
 - high_level
