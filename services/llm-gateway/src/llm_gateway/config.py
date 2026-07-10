@@ -187,6 +187,19 @@ class Settings(BaseSettings):
 
     posthog_api_base_url: str = "https://us.posthog.com"
     plan_cache_ttl: int = 900  # 15 minutes
+
+    # Premium (fable-tier) model IDs, as they appear in product allowlists (e.g.
+    # PRODUCTS["posthog_code"].allowed_models). Gated to usage-based plans only
+    # when premium_model_gate_flag_key is enabled — see services/feature_flags.py
+    # and dependencies.py's completion-path enforcement.
+    premium_models: list[str] = ["claude-fable-5"]
+    # PostHog feature flag key that turns the premium-model plan gate on/off, so
+    # the flip can be timed (e.g. with marketing emails) without a deploy.
+    premium_model_gate_flag_key: str = "posthog-code-premium-models-plan-gate"
+    # Used when flag evaluation is unavailable or errors. False = gate off, i.e.
+    # today's behavior (premium models available to all product users regardless
+    # of plan).
+    premium_model_gate_default: bool = False
     # Billing recomputes quota at most hourly, so we tolerate slight overage rather than
     # a Django roundtrip on every billable request.
     quota_cache_ttl: int = 300  # 5 minutes

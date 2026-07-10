@@ -11,6 +11,7 @@ from fastapi import Depends, HTTPException, Request, status
 from llm_gateway.auth.models import AuthenticatedUser
 from llm_gateway.auth.service import AuthService, get_auth_service
 from llm_gateway.circuit_breaker import AnthropicCircuitBreaker
+from llm_gateway.config import get_settings
 from llm_gateway.products.config import (
     ALLOWED_PRODUCTS,
     check_product_access,
@@ -25,7 +26,8 @@ from llm_gateway.request_context import (
     get_request_id,
     set_throttle_context,
 )
-from llm_gateway.services.plan_resolver import PlanInfo, resolve_plan_info
+from llm_gateway.services.feature_flags import is_premium_model_gate_enabled
+from llm_gateway.services.plan_resolver import PlanInfo, is_usage_based_plan, resolve_plan_info
 from llm_gateway.services.quota_resolver import QuotaResourceStatus, resolve_quota_status
 
 logger = structlog.get_logger(__name__)
@@ -53,6 +55,20 @@ async def get_authenticated_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
     return user
+
+
+async def get_optional_authenticated_user(
+    request: Request,
+    db_pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> AuthenticatedUser | None:
+    """Same lookup as :func:`get_authenticated_user`, but never raises 401.
+
+    For endpoints that must keep working for anonymous callers (e.g.
+    ``/v1/models``) while still adapting their response when a valid token is
+    presented — no/invalid auth simply resolves to ``None``.
+    """
+    return await auth_service.authenticate_request(request, db_pool)
 
 
 def get_product_from_request(request: Request) -> str:
@@ -181,6 +197,42 @@ async def resolve_plan_and_quota(
     return plan_info, QuotaResourceStatus(limited=False)
 
 
+_PREMIUM_MODEL_GATE_DETAIL_TEMPLATE = (
+    "{model} requires usage-based billing. Switch to a usage-based plan at "
+    "https://app.posthog.com/organization/billing to use premium models."
+)
+
+
+async def _check_premium_model_gate(product: str, model: str | None, plan_key: str | None) -> None:
+    """Deny premium (fable-tier) models for non-usage-based plans, once both the
+    product opts in (``ProductConfig.premium_models_gated``) and the
+    ``premium_model_gate_flag_key`` PostHog flag is enabled.
+
+    Deliberately NOT fail-open on a missing/unknown ``plan_key``: elsewhere in
+    this codebase (e.g. ``is_usage_based_plan``, ``BillableCreditThrottle``) an
+    unresolvable plan is treated as "not usage-based" but still lets the
+    request through when that's the safer default. Here it means the opposite
+    — the request is denied. The gate flag (and its
+    ``premium_model_gate_default`` off-by-default fallback) is the intended
+    safety valve for this feature; if a broken plan-resolution roundtrip also
+    fail-opened here, breaking plan resolution would trivially bypass the gate
+    and hand out premium models for free.
+    """
+    config = get_product_config(product)
+    if not (config and config.premium_models_gated):
+        return
+    if not model or model not in get_settings().premium_models:
+        return
+    if not await is_premium_model_gate_enabled():
+        return
+    if is_usage_based_plan(plan_key):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=_PREMIUM_MODEL_GATE_DETAIL_TEMPLATE.format(model=model),
+    )
+
+
 async def enforce_throttles(
     request: Request,
     user: Annotated[AuthenticatedUser, Depends(enforce_product_access)],
@@ -201,6 +253,9 @@ async def enforce_throttles(
         team_id=user.team_id,
         product=product,
     )
+
+    model = await get_model_from_request(request)
+    await _check_premium_model_gate(product, model, plan_info.plan_key)
 
     context = ThrottleContext(
         user=user,

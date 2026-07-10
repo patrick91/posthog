@@ -1,10 +1,15 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from llm_gateway.products.config import validate_product
+from llm_gateway.auth.models import AuthenticatedUser
+from llm_gateway.config import get_settings
+from llm_gateway.dependencies import get_optional_authenticated_user
+from llm_gateway.products.config import get_product_config, validate_product
+from llm_gateway.services.feature_flags import is_premium_model_gate_enabled
 from llm_gateway.services.model_registry import get_available_models
+from llm_gateway.services.plan_resolver import is_usage_based_plan, resolve_plan_info
 
 models_router = APIRouter(tags=["models"])
 
@@ -48,8 +53,36 @@ class ModelsResponse(BaseModel):
     models: list[ModelObject] = []  # Alias for `data` — codex-acp expects this field
 
 
-def _build_response(product: str) -> ModelsResponse:
+async def _should_omit_premium_models(request: Request, product: str, user: AuthenticatedUser | None) -> bool:
+    """Whether a /v1/models listing should leave out premium (fable-tier) models.
+
+    Mirrors the completion-path gate (``dependencies._check_premium_model_gate``)
+    but degrades safely for callers this endpoint can't fully identify:
+
+    - Gate off (flag disabled): never omit, for anyone — unchanged, unauthenticated
+      listing behavior.
+    - Gate on, no/invalid auth presented: omit. We can't resolve a plan for a
+      caller we can't identify, and listing a model the completion path would
+      then reject for that same (anonymous) caller is worse than omitting it.
+    - Gate on, valid auth presented: resolve the caller's plan and omit only for
+      non-usage-based plans, same as the completion path.
+    """
+    config = get_product_config(product)
+    if not (config and config.premium_models_gated):
+        return False
+    if not await is_premium_model_gate_enabled():
+        return False
+    if user is None:
+        return True
+    plan_info = await resolve_plan_info(request, user.user_id, product)
+    return not is_usage_based_plan(plan_info.plan_key)
+
+
+async def _build_response(request: Request, product: str, user: AuthenticatedUser | None) -> ModelsResponse:
     models = get_available_models(product)
+    if await _should_omit_premium_models(request, product, user):
+        premium_models = set(get_settings().premium_models)
+        models = [m for m in models if m.id not in premium_models]
     model_objects = [
         ModelObject(
             id=m.id,
@@ -65,12 +98,15 @@ def _build_response(product: str) -> ModelsResponse:
     return ModelsResponse(data=model_objects, models=model_objects)
 
 
+OptionalUser = Annotated[AuthenticatedUser | None, Depends(get_optional_authenticated_user)]
+
+
 @models_router.get("/v1/models")
-async def list_models() -> ModelsResponse:
-    return _build_response("llm_gateway")
+async def list_models(request: Request, user: OptionalUser) -> ModelsResponse:
+    return await _build_response(request, "llm_gateway", user)
 
 
 @models_router.get("/{product}/v1/models")
-async def list_models_for_product(product: str) -> ModelsResponse:
+async def list_models_for_product(product: str, request: Request, user: OptionalUser) -> ModelsResponse:
     validate_product(product)
-    return _build_response(product)
+    return await _build_response(request, product, user)
