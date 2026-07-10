@@ -1,8 +1,8 @@
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
-from typing import Any, Optional, cast
+from typing import Any, Optional, TypedDict, cast
 from uuid import UUID
 
 from django.conf import settings
@@ -13,6 +13,7 @@ import requests
 import structlog
 from requests import JSONDecodeError
 from rest_framework.exceptions import NotAuthenticated
+from retry import retry
 
 from posthog.cloud_utils import get_cached_instance_license
 from posthog.event_usage import report_user_action
@@ -145,6 +146,95 @@ def build_billing_provider_webhook_signature_headers(body: bytes) -> dict[str, s
     return {
         BILLING_PROVIDER_WEBHOOK_SIGNATURE_HEADER: f"{BILLING_PROVIDER_WEBHOOK_SIGNATURE_VERSION}={digest}",
         BILLING_PROVIDER_WEBHOOK_TIMESTAMP_HEADER: str(timestamp),
+    }
+
+
+# PostHog Code usage-based billing (query-layer seat split): plans whose key starts with this
+# prefix are the $0 usage-entitlement seats billed via posthog_code_credits; every other plan key
+# (free/pro/alpha seats) is seat-covered and excluded from that credit query. See
+# `posthog.tasks.usage_report.get_teams_with_posthog_code_credits_used_in_period`.
+POSTHOG_CODE_PRODUCT_KEY = "posthog_code"
+POSTHOG_CODE_USAGE_PLAN_KEY_PREFIX = "posthog-code-usage"
+
+ACTIVE_ROSTER_FETCH_RETRIES = 3
+ACTIVE_ROSTER_FETCH_RETRY_DELAY = 1
+ACTIVE_ROSTER_FETCH_RETRY_BACKOFF = 2
+
+
+class ActiveRosterSeat(TypedDict):
+    user_distinct_id: str
+    plan_key: str
+    status: str
+    organization_id: str
+
+
+def _build_active_roster_auth_headers() -> dict[str, str]:
+    """
+    Every other BillingManager call authenticates with `build_billing_token`, a JWT scoped to one
+    Organization. The active-roster endpoint is instance-scoped instead — it returns seats across
+    every organization on this instance/region — so it uses billing's PublicAPIKey mechanism (the
+    documented non-org-scoped, service-to-service auth; see billing's APIKeyAuthentication), sent
+    as X-API-Key. The key is provisioned in the billing service admin with GET permission on
+    /api/v2/seats/active-roster/ and configured here via the BILLING_SERVICE_API_KEY env var.
+    """
+    api_key = settings.BILLING_SERVICE_API_KEY
+    if not api_key:
+        raise NotAuthenticated("BILLING_SERVICE_API_KEY is not configured for billing service authentication")
+    return {"X-API-Key": api_key}
+
+
+@retry(
+    tries=ACTIVE_ROSTER_FETCH_RETRIES, delay=ACTIVE_ROSTER_FETCH_RETRY_DELAY, backoff=ACTIVE_ROSTER_FETCH_RETRY_BACKOFF
+)
+def _fetch_active_roster_page(product_key: str, on_date: date, cursor: str | None) -> dict[str, Any]:
+    params: dict[str, str] = {"product_key": product_key, "on_date": on_date.isoformat()}
+    if cursor:
+        params["cursor"] = cursor
+
+    res = requests.get(
+        f"{BILLING_SERVICE_URL}/api/v2/seats/active-roster/",
+        params=params,
+        headers=_build_active_roster_auth_headers(),
+        timeout=30,
+    )
+    handle_billing_service_error(res, valid_codes=(200,))
+    return res.json()
+
+
+def fetch_active_roster(product_key: str, on_date: date) -> list[ActiveRosterSeat]:
+    """
+    Fetch the full (paginated) active-seat roster for `product_key` as of `on_date` from the billing
+    service.
+
+    Raises after retries are exhausted — callers must not swallow this. Treating a failed fetch as an
+    empty roster would bill every seat holder for usage their seat already covers; treating it as a
+    full roster would bill no one.
+    """
+    seats: list[ActiveRosterSeat] = []
+    cursor: str | None = None
+    while True:
+        page = _fetch_active_roster_page(product_key, on_date, cursor)
+        seats.extend(page.get("results", []))
+        cursor = page.get("next")
+        if not cursor:
+            break
+
+    return seats
+
+
+def get_seat_covered_distinct_ids(product_key: str, on_date: date) -> set[str]:
+    """
+    Partition the active-seat roster into seat-covered distinct_ids: seats on a plan that is not a
+    usage-based plan (free/pro/alpha seats, already paid for via the seat itself). Usage-plan seats
+    (`plan_key` starting with `POSTHOG_CODE_USAGE_PLAN_KEY_PREFIX`) and any distinct_id absent from
+    the roster altogether are billable, and are not included in the returned set.
+    """
+    roster = fetch_active_roster(product_key, on_date)
+    return {
+        seat["user_distinct_id"]
+        for seat in roster
+        if seat.get("status") == "active"
+        and not seat.get("plan_key", "").startswith(POSTHOG_CODE_USAGE_PLAN_KEY_PREFIX)
     }
 
 

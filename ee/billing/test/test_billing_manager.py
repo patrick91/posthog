@@ -21,12 +21,15 @@ from posthog.models.organization import Organization, OrganizationMembership
 from posthog.models.user import User
 
 from ee.billing.billing_manager import (
+    ACTIVE_ROSTER_FETCH_RETRIES,
     BILLING_PROVIDER_WEBHOOK_SIGNATURE_HEADER,
     BILLING_PROVIDER_WEBHOOK_SIGNATURE_VERSION,
     BILLING_PROVIDER_WEBHOOK_TIMESTAMP_HEADER,
     BillingManager,
     _get_user_organization_role,
     build_billing_token,
+    fetch_active_roster,
+    get_seat_covered_distinct_ids,
 )
 from ee.billing.billing_types import BillingProvider, BillingStatus, Product
 from ee.models.license import License, LicenseManager
@@ -1363,3 +1366,114 @@ class TestRequestWithPostFallback(BaseTest):
         assert result == {"results": []}
         mock_get.assert_called_once()
         mock_post.assert_not_called()
+
+
+@override_settings(BILLING_SERVICE_API_KEY="pk_test_roster_key")
+class TestActiveRoster(BaseTest):
+    def setUp(self):
+        super().setUp()
+        TEST_clear_instance_license_cache()
+        self.license = super(LicenseManager, cast(LicenseManager, License.objects)).create(
+            key="license_id::license_secret",
+            plan="enterprise",
+            valid_until=datetime.datetime(2038, 1, 19, 3, 14, 7),
+        )
+
+    def tearDown(self):
+        TEST_clear_instance_license_cache()
+        super().tearDown()
+
+    def test_missing_api_key_raises(self):
+        with override_settings(BILLING_SERVICE_API_KEY=""):
+            with self.assertRaises(NotAuthenticated):
+                fetch_active_roster("posthog_code", datetime.date(2026, 7, 9))
+
+    @patch("ee.billing.billing_manager.requests.get")
+    def test_partitions_seat_covered_from_usage_plan_and_roster_absent_seats(self, mock_get):
+        """Only non-usage-plan seats (free/pro/alpha) are seat-covered; usage-plan seats and
+        distinct_ids absent from the roster altogether stay billable."""
+        mock_get.return_value = MagicMock(
+            status_code=200,
+            json=MagicMock(
+                return_value={
+                    "results": [
+                        {
+                            "user_distinct_id": "user_pro",
+                            "plan_key": "posthog-code-pro",
+                            "status": "active",
+                            "organization_id": "org_1",
+                        },
+                        {
+                            "user_distinct_id": "user_usage_plan",
+                            "plan_key": "posthog-code-usage-20260709",
+                            "status": "active",
+                            "organization_id": "org_2",
+                        },
+                    ],
+                    "next": None,
+                }
+            ),
+        )
+
+        seat_covered = get_seat_covered_distinct_ids("posthog_code", datetime.date(2026, 7, 9))
+
+        self.assertEqual(seat_covered, {"user_pro"})
+        self.assertNotIn("user_usage_plan", seat_covered)
+        self.assertNotIn("user_no_seat", seat_covered)
+
+    @patch("ee.billing.billing_manager.requests.get")
+    def test_fetch_active_roster_follows_pagination(self, mock_get):
+        mock_get.side_effect = [
+            MagicMock(
+                status_code=200,
+                json=MagicMock(
+                    return_value={
+                        "results": [
+                            {
+                                "user_distinct_id": "user_1",
+                                "plan_key": "posthog-code-free",
+                                "status": "active",
+                                "organization_id": "org_1",
+                            }
+                        ],
+                        "next": "cursor_2",
+                    }
+                ),
+            ),
+            MagicMock(
+                status_code=200,
+                json=MagicMock(
+                    return_value={
+                        "results": [
+                            {
+                                "user_distinct_id": "user_2",
+                                "plan_key": "posthog-code-free",
+                                "status": "active",
+                                "organization_id": "org_1",
+                            }
+                        ],
+                        "next": None,
+                    }
+                ),
+            ),
+        ]
+
+        roster = fetch_active_roster("posthog_code", datetime.date(2026, 7, 9))
+
+        self.assertEqual([seat["user_distinct_id"] for seat in roster], ["user_1", "user_2"])
+        self.assertEqual(mock_get.call_count, 2)
+        first_call_params = mock_get.call_args_list[0].kwargs["params"]
+        second_call_params = mock_get.call_args_list[1].kwargs["params"]
+        self.assertNotIn("cursor", first_call_params)
+        self.assertEqual(second_call_params["cursor"], "cursor_2")
+
+    @patch("ee.billing.billing_manager.requests.get")
+    def test_fetch_active_roster_raises_after_retries_exhausted(self, mock_get):
+        """A failing roster fetch must raise, not be treated as an empty (bill-everyone) or full
+        (bill-no-one) roster by callers."""
+        mock_get.side_effect = requests.exceptions.ConnectionError("boom")
+
+        with self.assertRaises(requests.exceptions.ConnectionError):
+            fetch_active_roster("posthog_code", datetime.date(2026, 7, 9))
+
+        self.assertEqual(mock_get.call_count, ACTIVE_ROSTER_FETCH_RETRIES)
