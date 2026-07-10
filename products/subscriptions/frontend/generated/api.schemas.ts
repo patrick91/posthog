@@ -68,9 +68,10 @@ export interface AIPromptConfigApi {
  * * `email` - Email
  * * `slack` - Slack
  */
-export type TargetTypeEnumApi = (typeof TargetTypeEnumApi)[keyof typeof TargetTypeEnumApi]
+export type SubscriptionTargetTypeEnumApi =
+    (typeof SubscriptionTargetTypeEnumApi)[keyof typeof SubscriptionTargetTypeEnumApi]
 
-export const TargetTypeEnumApi = {
+export const SubscriptionTargetTypeEnumApi = {
     Email: 'email',
     Slack: 'slack',
 } as const
@@ -205,7 +206,7 @@ export interface SubscriptionApi {
      *
      * * `email` - Email
      * * `slack` - Slack */
-    target_type: TargetTypeEnumApi
+    target_type: SubscriptionTargetTypeEnumApi
     /** Recipient(s): comma-separated email addresses for email, or Slack channel name/ID for slack. */
     target_value: string
     /** How often to deliver: daily, weekly, monthly, or yearly.
@@ -351,7 +352,7 @@ export interface PatchedSubscriptionApi {
      *
      * * `email` - Email
      * * `slack` - Slack */
-    target_type?: TargetTypeEnumApi
+    target_type?: SubscriptionTargetTypeEnumApi
     /** Recipient(s): comma-separated email addresses for email, or Slack channel name/ID for slack. */
     target_value?: string
     /** How often to deliver: daily, weekly, monthly, or yearly.
