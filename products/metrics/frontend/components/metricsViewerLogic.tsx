@@ -19,7 +19,11 @@ import { MetricsQuery, MetricsQueryClause, MetricsQueryFilter, NodeKind } from '
 import { QueryBasedInsightModel } from '~/types'
 import { PropertyOperator, UniversalFilterValue, UniversalFiltersGroup } from '~/types'
 
-import { metricsCharacterizeCreate, metricsQueryCreate } from 'products/metrics/frontend/generated/api'
+import {
+    metricsAttributesRetrieve,
+    metricsCharacterizeCreate,
+    metricsQueryCreate,
+} from 'products/metrics/frontend/generated/api'
 import { OtelMetricTypeEnumApi } from 'products/metrics/frontend/generated/api.schemas'
 import type {
     _MetricAnomalyReportApi,
@@ -68,7 +72,7 @@ export const NEW_QUERY_STARTED_ERROR_MESSAGE = 'A new metrics query started, can
 // A superseded or unmounted request rejects with an abort, not a real failure — never surface it as an error.
 // The cancel path aborts with NEW_QUERY_STARTED_ERROR_MESSAGE, whose text doesn't contain "abort", so match it
 // explicitly alongside the generic abort check (mirrors logsViewerDataLogic's isUserInitiatedError).
-const isUserInitiatedError = (error: unknown): boolean => {
+export const isUserInitiatedError = (error: unknown): boolean => {
     const errorStr = String(error).toLowerCase()
     return error === NEW_QUERY_STARTED_ERROR_MESSAGE || errorStr.includes('abort')
 }
@@ -146,12 +150,16 @@ export const metricsViewerLogic = kea<metricsViewerLogicType>([
     actions({
         setMetricName: (metricName: string) => ({ metricName }),
         setAggregation: (aggregation: MetricAggregation) => ({ aggregation }),
+        // Auto-applied on metric switch — a separate action so usage tracking can
+        // tell it apart from the user picking an aggregation themselves.
+        setRecommendedAggregation: (aggregation: MetricAggregation) => ({ aggregation }),
         setDateFrom: (dateFrom: string | null) => ({ dateFrom }),
         setDateTo: (dateTo: string | null) => ({ dateTo }),
         setViewMode: (viewMode: MetricsViewMode) => ({ viewMode }),
         setStatSummary: (statSummary: MetricSummary) => ({ statSummary }),
         setLiveRefresh: (liveRefresh: boolean) => ({ liveRefresh }),
         setGroupByKeys: (groupByKeys: string[]) => ({ groupByKeys }),
+        setGroupBySearch: (groupBySearch: string) => ({ groupBySearch }),
         setFilterGroup: (filterGroup: UniversalFiltersGroup) => ({ filterGroup }),
         // AbortController plumbing mirrors logsViewerDataLogic: a `cancelInProgress`
         // action aborts the previous controller before storing the new one.
@@ -162,7 +170,10 @@ export const metricsViewerLogic = kea<metricsViewerLogicType>([
         metricName: ['' as string, { setMetricName: (_, { metricName }) => metricName }],
         aggregation: [
             DEFAULT_AGGREGATION as MetricAggregation,
-            { setAggregation: (_, { aggregation }) => aggregation },
+            {
+                setAggregation: (_, { aggregation }) => aggregation,
+                setRecommendedAggregation: (_, { aggregation }) => aggregation,
+            },
         ],
         dateFrom: [DEFAULT_DATE_FROM as string | null, { setDateFrom: (_, { dateFrom }) => dateFrom }],
         dateTo: [null as string | null, { setDateTo: (_, { dateTo }) => dateTo }],
@@ -172,6 +183,8 @@ export const metricsViewerLogic = kea<metricsViewerLogicType>([
         liveRefresh: [false, { setLiveRefresh: (_, { liveRefresh }) => liveRefresh }],
         // Attribute keys to split the metric into one series each (e.g. ['service.name', 'env']).
         groupByKeys: [[] as string[], { setGroupByKeys: (_, { groupByKeys }) => groupByKeys }],
+        // Free-text search backing the group-by attribute-key autocomplete.
+        groupBySearch: ['' as string, { setGroupBySearch: (_, { groupBySearch }) => groupBySearch }],
         // The filter bar's UniversalFilters group; converted into backend matchers by `queryFilters`.
         filterGroup: [DEFAULT_UNIVERSAL_GROUP_FILTER, { setFilterGroup: (_, { filterGroup }) => filterGroup }],
         queryAbortController: [
@@ -198,11 +211,14 @@ export const metricsViewerLogic = kea<metricsViewerLogicType>([
             const metricType = values.items.find((item) => item.name === metricName)?.metric_type
             const recommended = metricType ? RECOMMENDED_AGGREGATION_BY_TYPE[metricType] : undefined
             if (recommended && recommended !== values.aggregation) {
-                actions.setAggregation(recommended)
+                actions.setRecommendedAggregation(recommended)
             }
         },
         saveAsInsightFailure: ({ error }) => {
             lemonToast.error(`Failed to save insight: ${error}`)
+        },
+        setGroupBySearch: () => {
+            actions.loadAttributeKeyOptions({})
         },
         cancelInProgressQuery: ({ controller }) => {
             if (values.queryAbortController !== null) {
@@ -231,6 +247,26 @@ export const metricsViewerLogic = kea<metricsViewerLogicType>([
         },
     })),
     loaders(({ values, actions }) => ({
+        // Backs the group-by attribute-key autocomplete. Scoped to the viewer's window so
+        // suggestions match the data on screen; debounced to match the chart fetch cadence.
+        attributeKeyOptions: [
+            [] as { key: string; label: string }[],
+            {
+                loadAttributeKeyOptions: async (_, breakpoint) => {
+                    await breakpoint(300)
+                    const dateFrom = resolveDate(values.dateFrom) ?? undefined
+                    const dateTo = resolveDate(values.dateTo) ?? undefined
+                    const response = await metricsAttributesRetrieve(String(values.currentTeamId), {
+                        search: values.groupBySearch,
+                        ...(dateFrom ? { dateFrom } : {}),
+                        ...(dateTo ? { dateTo } : {}),
+                        limit: 100,
+                    })
+                    breakpoint()
+                    return response.results.map((result) => ({ key: result.name, label: result.name }))
+                },
+            },
+        ],
         queryResults: [
             [] as MetricsViewerSeries[],
             {
