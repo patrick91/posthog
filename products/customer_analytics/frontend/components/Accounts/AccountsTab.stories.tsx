@@ -397,7 +397,7 @@ export const RowExpandedUsagePopulated: Story = {
     render: () => <App />,
     parameters: {
         testOptions: {
-            waitForSelector: ['[data-attr="accounts-refresh"]', '.DataVisualization canvas'],
+            waitForSelector: '[data-attr="accounts-refresh"]',
         },
     },
     decorators: billingTabDecorators(
